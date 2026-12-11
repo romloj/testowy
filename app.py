@@ -18802,6 +18802,234 @@ def _ensure_journal_reminder_scheduler():
 
 # === Uruchomienie aplikacji ===
 
+# ==============================================================================
+# === MODUŁ MOBIDZIENNIK (API DLA APLIKACJI ANDROID MEMOSCHEDULE) ===
+# ==============================================================================
+from bs4 import BeautifulSoup
+
+mobidziennik_bp = Blueprint('mobidziennik', __name__)
+
+MOBI_BASE_URL = os.getenv("MOBI_BASE_URL", "https://zspleczyce.mobidziennik.pl").rstrip("/")
+MOBI_LOGIN = os.getenv("MOBI_LOGIN")
+MOBI_PASSWORD = os.getenv("MOBI_PASSWORD")
+MOBI_API_SECRET_KEY = os.getenv("API_SECRET_KEY")
+
+_MOBI_POLISH_MONTHS = {
+    "sty": "01", "lut": "02", "mar": "03", "kwi": "04",
+    "maj": "05", "cze": "06", "lip": "07", "sie": "08",
+    "wrz": "09", "paź": "10", "paz": "10", "lis": "11", "gru": "12"
+}
+
+_MOBI_POLISH_WEEKDAYS = [
+    "poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"
+]
+
+
+def _verify_mobi_api_key():
+    x_api_key = request.headers.get("x-api-key") or request.headers.get("X-Api-Key")
+    if not MOBI_API_SECRET_KEY or x_api_key != MOBI_API_SECRET_KEY:
+        return False
+    return True
+
+
+def _get_mobi_session() -> requests.Session:
+    if not MOBI_LOGIN or not MOBI_PASSWORD:
+        raise RuntimeError("Brak zmiennych MOBI_LOGIN lub MOBI_PASSWORD w konfiguracji serwera.")
+
+    mobi_sess = requests.Session()
+    mobi_sess.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    })
+
+    login_url = f"{MOBI_BASE_URL}/dziennik"
+    resp = mobi_sess.get(login_url, timeout=15)
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    payload = {
+        "login": MOBI_LOGIN,
+        "haslo": MOBI_PASSWORD,
+    }
+    for hidden in soup.select("form input[type='hidden']"):
+        name = hidden.get("name")
+        value = hidden.get("value", "")
+        if name and name not in payload:
+            payload[name] = value
+
+    login_resp = mobi_sess.post(login_url, data=payload, timeout=15)
+    if 'name="haslo"' in login_resp.text or "Nieprawidłowy login" in login_resp.text:
+        raise ConnectionError("Błąd logowania do mobiDziennika (nieprawidłowy login lub hasło).")
+
+    return mobi_sess
+
+
+def _parse_mobi_date(text_val: str) -> str | None:
+    if not text_val:
+        return None
+    pl_short = re.search(r"(\d{1,2})\s+([a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ]{3})\s+(\d{4})", text_val.lower())
+    if pl_short:
+        day, month_abbr, year = pl_short.groups()
+        month_num = _MOBI_POLISH_MONTHS.get(month_abbr)
+        if month_num:
+            return f"{year}-{month_num}-{int(day):02d}"
+
+    iso_match = re.search(r"(\d{4}-\d{2}-\d{2})", text_val)
+    if iso_match:
+        return iso_match.group(1)
+
+    pl_match = re.search(r"(\d{2})\.(\d{2})\.(\d{4})", text_val)
+    if pl_match:
+        day, month, year = pl_match.groups()
+        return f"{year}-{month}-{day}"
+
+    return None
+
+
+@mobidziennik_bp.route('/api/mobidziennik/exams', methods=['GET'])
+def mobi_get_upcoming_exams():
+    if not _verify_mobi_api_key():
+        return jsonify({"detail": "Nieprawidłowy klucz API"}), 401
+
+    try:
+        mobi_sess = _get_mobi_session()
+        resp = mobi_sess.get(f"{MOBI_BASE_URL}/dziennik/sprawdziany", timeout=15)
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        today = datetime.now(TZ).date()
+        limit_date = today + timedelta(days=14)
+        upcoming_exams = []
+
+        for idx, row in enumerate(soup.select("table tr")):
+            td_elements = row.find_all("td")
+            if len(td_elements) < 5:
+                continue
+
+            cells = [td.get_text(" ", strip=True) for td in td_elements]
+            date_str = _parse_mobi_date(cells[0])
+            if not date_str:
+                continue
+
+            try:
+                event_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+
+            if today <= event_date <= limit_date:
+                subject = cells[2].capitalize() if cells[2] else "Przedmiot"
+
+                type_title_tag = td_elements[3].find(attrs={"title": True})
+                raw_type = type_title_tag["title"] if type_title_tag else cells[3]
+                if raw_type.lower().startswith("spr"):
+                    exam_type = "Sprawdzian"
+                elif raw_type.lower().startswith("kart"):
+                    exam_type = "Kartkówka"
+                else:
+                    exam_type = raw_type.capitalize() if raw_type else "Sprawdzian"
+
+                topic_title_tag = td_elements[4].find(attrs={"title": True})
+                topic = topic_title_tag["title"] if topic_title_tag else (cells[4] or "Brak opisu")
+
+                upcoming_exams.append({
+                    "id": f"exam_{idx}_{date_str}",
+                    "subject": subject,
+                    "type": exam_type,
+                    "topic": topic,
+                    "date": date_str
+                })
+
+        return jsonify({"exams": upcoming_exams}), 200
+
+    except RuntimeError as e:
+        return jsonify({"detail": str(e)}), 500
+    except ConnectionError as e:
+        return jsonify({"detail": str(e)}), 502
+    except Exception as e:
+        print(f"❌ Błąd mobiDziennik /exams: {e}")
+        return jsonify({"detail": f"Błąd wewnętrzny: {str(e)}"}), 500
+
+
+@mobidziennik_bp.route('/api/mobidziennik/packing-list', methods=['GET'])
+def mobi_get_tomorrow_packing_list():
+    if not _verify_mobi_api_key():
+        return jsonify({"detail": "Nieprawidłowy klucz API"}), 401
+
+    try:
+        mobi_sess = _get_mobi_session()
+
+        tomorrow = (datetime.now(TZ) + timedelta(days=1)).date()
+        tomorrow_str = tomorrow.strftime("%Y-%m-%d")
+        tomorrow_pl = tomorrow.strftime("%d.%m.%Y")
+        tomorrow_short = tomorrow.strftime("%d.%m")
+        tomorrow_weekday = _MOBI_POLISH_WEEKDAYS[tomorrow.weekday()]
+
+        resp = mobi_sess.get(f"{MOBI_BASE_URL}/dziennik/planlekcji", timeout=15)
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        subjects_seen = set()
+        packing_items = []
+
+        target_col_idx = None
+        table_rows = soup.select("table tr")
+        if table_rows:
+            headers = table_rows[0].find_all(["th", "td"])
+            for col_idx, th in enumerate(headers):
+                header_text = th.get_text(" ", strip=True).lower()
+                if (
+                    tomorrow_str in header_text
+                    or tomorrow_pl in header_text
+                    or tomorrow_short in header_text
+                    or tomorrow_weekday in header_text
+                ):
+                    target_col_idx = col_idx
+                    break
+
+        if target_col_idx is not None:
+            for idx, row in enumerate(table_rows[1:]):
+                cols = row.find_all(["td", "th"])
+                if len(cols) > target_col_idx:
+                    cell = cols[target_col_idx]
+                    bold_tag = cell.find(["b", "strong"])
+                    if bold_tag:
+                        raw_subject = bold_tag.get_text(" ", strip=True)
+                    else:
+                        lines = [line.strip() for line in cell.get_text("\n").splitlines() if line.strip()]
+                        raw_subject = lines[0] if lines else ""
+
+                    full_cell_text = cell.get_text(" ", strip=True).lower()
+                    if not raw_subject or "odwołan" in full_cell_text or raw_subject == "-":
+                        continue
+
+                    subject_name = raw_subject.capitalize()
+                    if subject_name not in subjects_seen:
+                        subjects_seen.add(subject_name)
+                        packing_items.append({
+                            "id": f"subj_{idx}_{subject_name}",
+                            "subjectName": subject_name,
+                            "extraNotes": None
+                        })
+
+        exams_resp = mobi_sess.get(f"{MOBI_BASE_URL}/dziennik/sprawdziany", timeout=15)
+        exams_soup = BeautifulSoup(exams_resp.text, "html.parser")
+        for idx, row in enumerate(exams_soup.select("table tr")):
+            tds = row.find_all("td")
+            if len(tds) >= 5:
+                cells = [td.get_text(" ", strip=True) for td in tds]
+                if _parse_mobi_date(cells[0]) == tomorrow_str:
+                    note = f"{cells[2].capitalize()}: {cells[4]}"
+                    packing_items.insert(0, {
+                        "id": f"event_{idx}_{tomorrow_str}",
+                        "subjectName": "Ważne na jutro",
+                        "extraNotes": note
+                    })
+
+        return jsonify({"date": tomorrow_str, "items": packing_items}), 200
+
+    except RuntimeError as e:
+        return jsonify({"detail": str(e)}), 500
+    except ConnectionError as e:
+        return jsonify({"detail": str(e)}), 502
+    except Exception as e:
+        print(f"❌ Błąd mobiDziennik /packing-list: {e}")
+        return jsonify({"detail": f"Błąd wewnętrzny: {str(e)}"}), 500
 
 
 app.register_blueprint(auth_bp, url_prefix="")
@@ -18812,6 +19040,7 @@ start_journal_reminder_scheduler()
 
 
 app.register_blueprint(kadry_bp)
+app.register_blueprint(mobidziennik_bp)
 
 if not init_all_tables():
     print("KRYTYCZNY BŁĄD: Nie udało się zainicjalizować tabel. Aplikacja zatrzymana.")
