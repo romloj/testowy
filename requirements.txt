@@ -1,0 +1,12 @@
+Flask==2.3.3
+Flask-SQLAlchemy==3.0.5
+Flask-HTTPAuth==4.6.0
+werkzeug==2.3.7
+pydantic==2.1.1
+email-validator==2.0.0
+psycopg2-binary==2.9.7
+gunicorn==21.2.0
+pytz
+python-dotenv
+requests
+flask-cors
