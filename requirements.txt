@@ -10,3 +10,4 @@ pytz
 python-dotenv
 requests
 flask-cors
+beautifulsoup4
